@@ -73,17 +73,17 @@ type WiFiModule struct {
 
 func NewWiFiModule(s *session.Session) *WiFiModule {
 	mod := &WiFiModule{
-		SessionModule:   session.NewSessionModule("wifi", s),
-		iface:           s.Interface,
-		bruteforce:      NewBruteForceConfig(),
-		minRSSI:         -200,
-		apTTL:           300,
-		staTTL:          300,
-		channel:         0,
-		stickChan:       0,
-		hopPeriod:       250 * time.Millisecond,
-		hopChanges:      make(chan bool),
-		ap:              nil,
+		SessionModule: session.NewSessionModule("wifi", s),
+		iface:         s.Interface,
+		bruteforce:    NewBruteForceConfig(),
+		minRSSI:       -200,
+		apTTL:         300,
+		staTTL:        300,
+		channel:       0,
+		stickChan:     0,
+		hopPeriod:     250 * time.Millisecond,
+		hopChanges:    make(chan bool),
+		ap:            nil,
 		// unlike general-purpose bettercap use, this fork is built around
 		// unattended handshake capture: a frame failing its FCS check
 		// doesn't mean the EAPOL/ESSID bytes we actually care about are
@@ -702,18 +702,34 @@ func (mod *WiFiModule) updateInfo(dot11 *layers.Dot11, packet gopacket.Packet) {
 			// makes stations with encryption enabled switch to OPEN.
 			// Prevent this behaviour by not downgrading the encryption.
 			bssid := dot11.Address3.String()
-			if station, found := mod.Session.WiFi.Get(bssid); found && station.IsOpen() {
-				station.Encryption = enc
-				station.Cipher = cipher
-				station.Authentication = auth
+			if station, found := mod.Session.WiFi.Get(bssid); found {
+				// station is a *network.AccessPoint (embeds sync.RWMutex);
+				// take its lock before touching fields that MarshalJSON
+				// reads under the same lock (RLock), to avoid racing with
+				// the REST API event-streaming goroutine. Without this,
+				// concurrent map writes to station.WPS below raced with
+				// MarshalJSON's reflection-based encoding of that same
+				// map, causing a "fatal error: concurrent map iteration
+				// and map write" crash - worse in busy RF environments
+				// with lots of WPS-advertising APs (frequent probe/beacon
+				// traffic). See chat/issue notes, 2026-11-28.
+				station.Lock()
+				if station.IsOpen() {
+					station.Encryption = enc
+					station.Cipher = cipher
+					station.Authentication = auth
+				}
+				station.Unlock()
 			}
 		}
 
 		if ok, bssid, info := packets.Dot11ParseWPS(packet, dot11); ok {
 			if station, found := mod.Session.WiFi.Get(bssid.String()); found {
+				station.Lock()
 				for name, value := range info {
 					station.WPS[name] = value
 				}
+				station.Unlock()
 			}
 		}
 	}
