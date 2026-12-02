@@ -682,7 +682,19 @@ func (mod *WiFiModule) Configure() error {
 
 		// we need to start somewhere, this is just to check if
 		// this OS supports switching channel programmatically.
-		if err = network.SetInterfaceChannel(ifName, 1); err != nil {
+		// Right after opening the monitor-mode pcap handle above, 'iw set
+		// freq' can transiently fail with "Operation not supported" on some
+		// adapters/drivers (observed with Realtek 8812au/8821au) while that
+		// handle is still settling - a hard failure here aborted the whole
+		// wifi module startup, needing a full module restart to recover.
+		// Retry a few times before giving up. See chat 2026-12-01.
+		for attempt := 0; attempt < 5; attempt++ {
+			if err = network.SetInterfaceChannel(ifName, 1); err == nil {
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		if err != nil {
 			return fmt.Errorf("error while initializing %s to channel 1: %s", ifName, err)
 		}
 		mod.State.Store("channel", 1)
