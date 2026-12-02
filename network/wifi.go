@@ -2,8 +2,12 @@ package network
 
 import (
 	"encoding/json"
+	"hash/crc32"
+	"io"
 	"os"
 	"path/filepath"
+	"runtime"
+	"sort"
 	"strconv"
 	"sync"
 	"time"
@@ -82,6 +86,42 @@ type WiFi struct {
 	iface   *Endpoint
 	newCb   APNewCallback
 	lostCb  APLostCallback
+
+	shakesLock    sync.Mutex
+	shakesWriters map[string]*ngHandshakeWriter
+}
+
+// ngHandshakeWriter holds a persistent pcapng writer for one handshake
+// output file, kept open for the life of the process instead of being
+// reopened (and writing a brand new section) on every single packet.
+// Reopening per-packet is what causes the pcapng interface count to climb
+// past hcxpcapngtool's 255-interface cap on long-running captures.
+type ngHandshakeWriter struct {
+	file   *os.File
+	writer *pcapgo.NgWriter
+	// seen dedups by content checksum at the point of writing to *this
+	// file*, not per-station: the AP's own beacon frame (captured once,
+	// early) gets copied into every new client's own Handshake.unsaved
+	// queue (see discoverHandshakes, "adding beacon frame to handshake"),
+	// so a per-station dedup only catches a station re-sending its own
+	// copy - it doesn't catch a second, different client re-injecting
+	// that same early-timestamped beacon after later data has already
+	// been written, which reintroduces the "out of sequence" ordering
+	// this whole file is trying to avoid.
+	seen map[uint32]struct{}
+	// lastTS is the timestamp of the last packet actually written to this
+	// file. Per-call sorting only orders packets *within* one save; it
+	// can't fix a genuinely different (non-duplicate) frame that was
+	// queued early into some quiet client's own unsaved buffer via
+	// AddExtra and only gets flushed much later, once that specific
+	// client finally has another triggering event - by which point
+	// *other, busier* clients of the same AP have already pushed this
+	// file's timestamps well past it. Clamping to a running monotonic
+	// floor fixes that cross-call, cross-client case: it doesn't lose any
+	// EAPOL/crypto content (that lives in the packet payload, not the
+	// timestamp), it just keeps the file's timestamp column monotonic,
+	// which is all hcxpcapngtool's check actually requires.
+	lastTS time.Time
 }
 
 type wifiJSON struct {
@@ -254,49 +294,176 @@ func (w *WiFi) NumHandshakes() int {
 	return sum
 }
 
-func (w *WiFi) SaveHandshakesTo(fileName string, linkType layers.LinkType) error {
+type pendingHandshakePacket struct {
+	ci   gopacket.CaptureInfo
+	data []byte
+}
+
+func (w *WiFi) SaveHandshakesTo(ap *AccessPoint, fileName string, linkType layers.LinkType) error {
+	hw, err := w.getHandshakeWriter(fileName, linkType)
+	if err != nil {
+		return err
+	}
+
+	// Collect first, write after: ap.Clients() is a map, and Go randomizes
+	// map iteration order on every pass. Writing straight from that loop
+	// interleaves different stations' (already-chronological) packet runs
+	// in random order, which is what was producing pcapng's "out of
+	// sequence timestamps" warning - not a capture-timing issue.
+	//
+	// Scoped to just this ap's clients - this used to iterate every AP in
+	// w.aps regardless of which one fileName belongs to, so any AP's save
+	// would drain (EachUnsavedPacket empties the buffer) and write every
+	// *other* AP's pending packets too, mixing unrelated networks into a
+	// single AP's capture file and making "out of sequence" effectively
+	// unfixable at the write-ordering level alone.
+	var pending []pendingHandshakePacket
+
+	w.RLock()
+	for _, station := range ap.Clients() {
+		// if half (which includes also complete) or has pmkid
+		if station.Handshake.Any() {
+			station.Handshake.EachUnsavedPacket(func(pkt gopacket.Packet) {
+				ci := pkt.Metadata().CaptureInfo
+				ci.InterfaceIndex = 0
+				pending = append(pending, pendingHandshakePacket{ci: ci, data: pkt.Data()})
+			})
+		}
+	}
+	w.RUnlock()
+
+	sort.Slice(pending, func(i, j int) bool {
+		return pending[i].ci.Timestamp.Before(pending[j].ci.Timestamp)
+	})
+
+	for _, p := range pending {
+		sum := crc32.ChecksumIEEE(p.data)
+		if _, dup := hw.seen[sum]; dup {
+			continue
+		}
+		if !hw.lastTS.IsZero() && p.ci.Timestamp.Before(hw.lastTS) {
+			p.ci.Timestamp = hw.lastTS.Add(time.Nanosecond)
+		}
+		if err := hw.writer.WritePacket(p.ci, p.data); err != nil {
+			return err
+		}
+		hw.lastTS = p.ci.Timestamp
+		hw.seen[sum] = struct{}{}
+	}
+
+	return hw.writer.Flush()
+}
+
+// lastPcapngPacketTimestamp reads through every packet in an existing
+// pcapng file to find the timestamp of the last one written, so a resumed
+// capture can keep its monotonic timestamp guarantee across the boundary
+// between one process run's packets and the next's. ok is only true if the
+// file parsed cleanly through to a real EOF - any other error means the
+// file may be truncated or corrupted, and the caller falls back to
+// starting a fresh section rather than risking an invalid append.
+func lastPcapngPacketTimestamp(fileName string) (ts time.Time, ok bool) {
+	fp, err := os.Open(fileName)
+	if err != nil {
+		return ts, false
+	}
+	defer fp.Close()
+
+	reader, err := pcapgo.NewNgReader(fp, pcapgo.DefaultNgReaderOptions)
+	if err != nil {
+		return ts, false
+	}
+
+	found := false
+	for {
+		_, ci, err := reader.ZeroCopyReadPacketData()
+		if err == io.EOF {
+			break
+		} else if err != nil {
+			return ts, false
+		}
+		ts = ci.Timestamp
+		found = true
+	}
+	return ts, found
+}
+
+// getHandshakeWriter returns the persistent pcapng writer for fileName,
+// opening and registering it the first time it's requested.
+func (w *WiFi) getHandshakeWriter(fileName string, linkType layers.LinkType) (*ngHandshakeWriter, error) {
+	w.shakesLock.Lock()
+	defer w.shakesLock.Unlock()
+
+	if hw, found := w.shakesWriters[fileName]; found {
+		return hw, nil
+	}
+
 	// check if folder exists first
 	dirName := filepath.Dir(fileName)
 	if _, err := os.Stat(dirName); err != nil {
 		if err = os.MkdirAll(dirName, os.ModePerm); err != nil {
-			return err
+			return nil, err
+		}
+	}
+
+	// a prior process run may have already written a section to this file
+	// (pwnagotchi restarting between handshakes is routine) - if so, seed
+	// lastTS from its last packet and append into that section instead of
+	// starting a brand new one, otherwise "used capture interfaces" grows
+	// by one on every restart, recreating the same interface-count blowup
+	// the persistent-writer fix solved for per-packet reopens, just
+	// triggered by process restarts instead.
+	var lastTS time.Time
+	appendExisting := false
+	if stat, err := os.Stat(fileName); err == nil && stat.Size() > 0 {
+		if last, ok := lastPcapngPacketTimestamp(fileName); ok {
+			lastTS = last
+			appendExisting = true
 		}
 	}
 
 	fp, err := os.OpenFile(fileName, os.O_APPEND|os.O_CREATE|os.O_RDWR, 0666)
 	if err != nil {
-		return err
-	}
-	defer fp.Close()
-
-	writer, err := pcapgo.NewNgWriter(fp, linkType)
-	if err != nil {
-		return err
+		return nil, err
 	}
 
-	defer writer.Flush()
+	opts := pcapgo.NgWriterOptions{
+		SectionInfo: pcapgo.NgSectionInfo{
+			Hardware:    runtime.GOARCH,
+			OS:          runtime.GOOS,
+			Application: "Pwnagotchi",
+		},
+	}
 
-	w.RLock()
-	defer w.RUnlock()
-
-	for _, ap := range w.aps {
-		for _, station := range ap.Clients() {
-			// if half (which includes also complete) or has pmkid
-			if station.Handshake.Any() {
-				err = nil
-				station.Handshake.EachUnsavedPacket(func(pkt gopacket.Packet) {
-					if err == nil {
-						ci := pkt.Metadata().CaptureInfo
-						ci.InterfaceIndex = 0
-						err = writer.WritePacket(ci, pkt.Data())
-					}
-				})
-				if err != nil {
-					return err
-				}
-			}
+	var writer *pcapgo.NgWriter
+	if appendExisting {
+		writer = pcapgo.NewNgWriterAppendInterface(fp, opts)
+	} else {
+		intf := pcapgo.DefaultNgInterface
+		intf.LinkType = linkType
+		if writer, err = pcapgo.NewNgWriterInterface(fp, intf, opts); err != nil {
+			fp.Close()
+			return nil, err
 		}
 	}
 
-	return nil
+	hw := &ngHandshakeWriter{file: fp, writer: writer, seen: make(map[uint32]struct{}), lastTS: lastTS}
+	if w.shakesWriters == nil {
+		w.shakesWriters = make(map[string]*ngHandshakeWriter)
+	}
+	w.shakesWriters[fileName] = hw
+	return hw, nil
+}
+
+// CloseHandshakeWriters flushes and closes every open handshake pcapng
+// writer. Must be called on session/module shutdown so file handles don't
+// leak and the last written packets are actually flushed to disk.
+func (w *WiFi) CloseHandshakeWriters() {
+	w.shakesLock.Lock()
+	defer w.shakesLock.Unlock()
+
+	for fileName, hw := range w.shakesWriters {
+		hw.writer.Flush()
+		hw.file.Close()
+		delete(w.shakesWriters, fileName)
+	}
 }

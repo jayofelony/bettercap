@@ -73,18 +73,24 @@ type WiFiModule struct {
 
 func NewWiFiModule(s *session.Session) *WiFiModule {
 	mod := &WiFiModule{
-		SessionModule:   session.NewSessionModule("wifi", s),
-		iface:           s.Interface,
-		bruteforce:      NewBruteForceConfig(),
-		minRSSI:         -200,
-		apTTL:           300,
-		staTTL:          300,
-		channel:         0,
-		stickChan:       0,
-		hopPeriod:       250 * time.Millisecond,
-		hopChanges:      make(chan bool),
-		ap:              nil,
-		skipBroken:      true,
+		SessionModule: session.NewSessionModule("wifi", s),
+		iface:         s.Interface,
+		bruteforce:    NewBruteForceConfig(),
+		minRSSI:       -200,
+		apTTL:         300,
+		staTTL:        300,
+		channel:       0,
+		stickChan:     0,
+		hopPeriod:     250 * time.Millisecond,
+		hopChanges:    make(chan bool),
+		ap:            nil,
+		// unlike general-purpose bettercap use, this fork is built around
+		// unattended handshake capture: a frame failing its FCS check
+		// doesn't mean the EAPOL/ESSID bytes we actually care about are
+		// corrupted, and hcxpcapngtool/hashcat's nonce-error-correction
+		// already accounts for imperfect data downstream. Capture
+		// everything by default instead of pre-filtering it away.
+		skipBroken:      false,
 		apRunning:       false,
 		deauthSkip:      []net.HardwareAddr{},
 		deauthSilent:    false,
@@ -404,9 +410,9 @@ func NewWiFiModule(s *session.Session) *WiFiModule {
 		}))
 
 	mod.AddParam(session.NewStringParameter("wifi.handshakes.file",
-		"~/bettercap-wifi-handshakes.pcap",
+		"~/bettercap-wifi-handshakes.pcapng",
 		"",
-		"File path of the pcap file to save handshakes to."))
+		"File path of the pcapng file to save handshakes to."))
 
 	mod.AddParam(session.NewBoolParameter("wifi.handshakes.aggregate",
 		"true",
@@ -502,7 +508,7 @@ func NewWiFiModule(s *session.Session) *WiFiModule {
 		"If channel hopping is enabled (empty wifi.recon.channel), this is the time in milliseconds the algorithm will hop on every channel (it'll be doubled if both 2.4 and 5.0 bands are available)."))
 
 	mod.AddParam(session.NewBoolParameter("wifi.skip-broken",
-		"true",
+		"false",
 		"If true, dot11 packets with an invalid checksum will be skipped."))
 
 	return mod
@@ -676,7 +682,19 @@ func (mod *WiFiModule) Configure() error {
 
 		// we need to start somewhere, this is just to check if
 		// this OS supports switching channel programmatically.
-		if err = network.SetInterfaceChannel(ifName, 1); err != nil {
+		// Right after opening the monitor-mode pcap handle above, 'iw set
+		// freq' can transiently fail with "Operation not supported" on some
+		// adapters/drivers (observed with Realtek 8812au/8821au) while that
+		// handle is still settling - a hard failure here aborted the whole
+		// wifi module startup, needing a full module restart to recover.
+		// Retry a few times before giving up. See chat 2026-12-01.
+		for attempt := 0; attempt < 5; attempt++ {
+			if err = network.SetInterfaceChannel(ifName, 1); err == nil {
+				break
+			}
+			time.Sleep(500 * time.Millisecond)
+		}
+		if err != nil {
 			return fmt.Errorf("error while initializing %s to channel 1: %s", ifName, err)
 		}
 		mod.State.Store("channel", 1)
@@ -696,18 +714,34 @@ func (mod *WiFiModule) updateInfo(dot11 *layers.Dot11, packet gopacket.Packet) {
 			// makes stations with encryption enabled switch to OPEN.
 			// Prevent this behaviour by not downgrading the encryption.
 			bssid := dot11.Address3.String()
-			if station, found := mod.Session.WiFi.Get(bssid); found && station.IsOpen() {
-				station.Encryption = enc
-				station.Cipher = cipher
-				station.Authentication = auth
+			if station, found := mod.Session.WiFi.Get(bssid); found {
+				// station is a *network.AccessPoint (embeds sync.RWMutex);
+				// take its lock before touching fields that MarshalJSON
+				// reads under the same lock (RLock), to avoid racing with
+				// the REST API event-streaming goroutine. Without this,
+				// concurrent map writes to station.WPS below raced with
+				// MarshalJSON's reflection-based encoding of that same
+				// map, causing a "fatal error: concurrent map iteration
+				// and map write" crash - worse in busy RF environments
+				// with lots of WPS-advertising APs (frequent probe/beacon
+				// traffic). See chat/issue notes, 2026-11-28.
+				station.Lock()
+				if station.IsOpen() {
+					station.Encryption = enc
+					station.Cipher = cipher
+					station.Authentication = auth
+				}
+				station.Unlock()
 			}
 		}
 
 		if ok, bssid, info := packets.Dot11ParseWPS(packet, dot11); ok {
 			if station, found := mod.Session.WiFi.Get(bssid.String()); found {
+				station.Lock()
 				for name, value := range info {
 					station.WPS[name] = value
 				}
+				station.Unlock()
 			}
 		}
 	}
@@ -809,6 +843,7 @@ func (mod *WiFiModule) forcedStop() error {
 		if mod.handle != nil {
 			mod.handle.Close()
 		}
+		mod.Session.WiFi.CloseHandshakeWriters()
 	})
 }
 
@@ -830,5 +865,6 @@ func (mod *WiFiModule) Stop() error {
 		if mod.handle != nil {
 			mod.handle.Close()
 		}
+		mod.Session.WiFi.CloseHandshakeWriters()
 	})
 }
